@@ -1,0 +1,20 @@
+services:
+  qpack-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: qpack-drill:latest
+    container_name: qpack-drill
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5); sys.exit(0 if r.status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s

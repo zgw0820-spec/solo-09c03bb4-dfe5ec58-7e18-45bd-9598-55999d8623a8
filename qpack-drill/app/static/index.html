@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HTTP/3 QPACK 动态表阻塞演练 · pylsqpack</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">QPACK</div>
+      <div>
+        <h1>内网制品网关 · HTTP/3 响应头压缩演练</h1>
+        <p class="subtitle">FastAPI 驱动 · <code>pylsqpack</code>（ls-qpack）真实编解码 · 同一条模拟连接上的阻塞流 / 动态表 / 确认反馈</p>
+      </div>
+    </div>
+    <div class="badges" id="healthBadges">
+      <span class="badge badge-muted">连接未建立</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- 样例批次 -->
+    <section class="card span-12" id="batchCard">
+      <div class="card-head">
+        <h2>① 同一批样例（换上限重跑不变）</h2>
+        <div class="batch-totals" id="batchTotals">加载样例中…</div>
+      </div>
+      <div class="sample-strip" id="sampleStrip"></div>
+      <p class="hint">
+        批次含 <b>4 条下载响应 D1–D4</b>（每条带相同的 10 个重复长头：制品 ID、SHA-256、签名存储 URI、链路追踪、副本集、缓存键）
+        和 <b>1 条清单响应 M</b>（仅 4 个短头，静态表即可解）。清单 JSON 本体由 FastAPI 真实提供：
+        <a href="/api/manifest" target="_blank" rel="noopener">/api/manifest</a>。
+      </p>
+    </section>
+
+    <!-- 控制台 -->
+    <section class="card span-12 control-card">
+      <div class="control-row">
+        <div class="control-group">
+          <label class="control-label">阻塞流上限 <code>SETTINGS_QPACK_MAX_BLOCKED_STREAMS</code></label>
+          <div class="seg" id="capSeg" role="group" aria-label="阻塞流上限">
+            <button data-cap="0">0</button>
+            <button data-cap="1">1</button>
+            <button data-cap="2" class="active">2</button>
+            <button data-cap="3">3</button>
+            <button data-cap="4">4</button>
+          </div>
+        </div>
+        <div class="control-group">
+          <label class="control-label">新一轮初始闸门</label>
+          <div class="check-row">
+            <label><input type="checkbox" id="initHoldEnc" checked /> 扣住编码流</label>
+            <label><input type="checkbox" id="initHoldFb" /> 扣住解码反馈</label>
+          </div>
+        </div>
+        <div class="control-group buttons">
+          <button class="btn btn-primary" id="btnNew">▶ 开始新一轮</button>
+          <button class="btn" id="btnStep">单步推进</button>
+          <button class="btn" id="btnRun">自动跑完</button>
+          <button class="btn btn-accent" id="btnGuided">🎬 引导演示</button>
+          <button class="btn btn-ghost" id="btnStop" disabled>停止</button>
+        </div>
+      </div>
+      <div class="gate-row">
+        <div class="gate-card" id="gateEncCard">
+          <div class="gate-info">
+            <span class="gate-name">编码流（Encoder Stream · 表更新）</span>
+            <span class="gate-state" id="gateEncState">—</span>
+          </div>
+          <button class="gate-btn" id="gateEncBtn">—</button>
+          <div class="gate-queue" id="gateEncQueue"></div>
+        </div>
+        <div class="gate-card" id="gateFbCard">
+          <div class="gate-info">
+            <span class="gate-name">解码反馈流（Decoder Feedback · ACK）</span>
+            <span class="gate-state" id="gateFbState">—</span>
+          </div>
+          <button class="gate-btn" id="gateFbBtn">—</button>
+          <div class="gate-queue" id="gateFbQueue"></div>
+        </div>
+        <div class="budget-card">
+          <div class="budget-title">编码端潜在阻塞流（按已收确认计算）</div>
+          <div class="budget-meter"><div class="budget-fill" id="budgetFill"></div></div>
+          <div class="budget-text" id="budgetText">尚无会话</div>
+        </div>
+      </div>
+      <div class="narration" id="narration">选择上限后点击「开始新一轮」，或直接点「🎬 引导演示」观看完整剧本。</div>
+    </section>
+
+    <!-- 连接通道 + 流卡片 -->
+    <section class="card span-8">
+      <div class="card-head"><h2>② 模拟连接：通道与各响应流</h2><span class="card-sub" id="sessionMeta"></span></div>
+      <div class="lane">
+        <div class="lane-label lane-enc">编码流 lane</div>
+        <div class="lane-body" id="encLane"></div>
+      </div>
+      <div class="stream-grid" id="streamGrid"></div>
+      <div class="lane">
+        <div class="lane-label lane-fb">反馈 lane</div>
+        <div class="lane-body" id="fbLane"></div>
+      </div>
+    </section>
+
+    <!-- 右侧：字节统计 + 日志 -->
+    <aside class="span-4 side-col">
+      <section class="card">
+        <div class="card-head"><h2>③ 压缩了多少字节</h2></div>
+        <div id="statsPanel" class="stats-panel"><p class="muted">暂无会话数据</p></div>
+      </section>
+      <section class="card log-card">
+        <div class="card-head">
+          <h2>④ 事件时间线</h2>
+          <button class="btn-mini" id="btnClearLog">清屏</button>
+        </div>
+        <div class="log-console" id="logConsole"></div>
+      </section>
+    </aside>
+
+    <!-- 跨上限对比 -->
+    <section class="card span-12">
+      <div class="card-head">
+        <h2>⑤ 同一批样例换上限重跑 · 实测对比</h2>
+        <div class="compare-controls">
+          <div class="seg seg-small" id="compareScript">
+            <button data-script="encoder_hold" class="active">扣编码流剧本</button>
+            <button data-script="feedback_hold">扣反馈剧本</button>
+          </div>
+          <button class="btn-mini" id="btnReloadCompare">重新跑对比</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="compare-table" id="compareTable">
+          <thead>
+            <tr>
+              <th>上限</th><th>头块 B</th><th>表更新 B</th><th>设置 B</th><th>反馈 B</th>
+              <th>QPACK 合计</th><th>较原始字段节省</th><th>接收端阻塞流</th><th>编码端排队</th>
+              <th>中段解码顺序</th><th>最终解码顺序</th><th>核对</th><th></th>
+            </tr>
+          </thead>
+          <tbody id="compareBody"><tr><td colspan="13" class="muted">正在用 pylsqpack 逐上限实跑…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint">
+        对比行由后端 <code>/api/compare</code> 用同一引擎无头实跑生成：每个上限都完整执行「发送 → 扣住段 → 放行 → 接续」。
+        点击行末「用此上限开一轮」可在上方交互式复现。
+      </p>
+    </section>
+
+    <footer class="span-12 footer">
+      <span>QPACK 演练页 · 编解码均为 <code>pylsqpack 1.1.3</code> 真实调用（<code>Encoder.encode</code> / <code>Decoder.feed_header|feed_encoder|resume_header</code>）</span>
+      <span>语义参照 RFC 9204 · 仅用于内网网关 HTTP/3 启用前的本地演练</span>
+    </footer>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
