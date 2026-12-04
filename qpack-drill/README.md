@@ -6,6 +6,10 @@
 放行**编码流**与**解码反馈流**，并按「编码端已收到的确认」计算潜在阻塞流、
 强制执行每轮的阻塞流上限。
 
+排查卡顿时可在页面**保存演练现场**生成分享链接：同事打开链接即由 pylsqpack
+重建一条独立的模拟连接（当时的阻塞流、已收确认、闸门队列与字节统计原样恢复），
+可接着单步或切换闸门；记录持久化在数据卷中，重启后链接仍可用。
+
 打开页面（Docker Compose 启动后）：<http://localhost:8080/>
 
 ---
@@ -83,6 +87,11 @@ docker compose up --build
 `cp310-abi3-manylinux_x86_64` 预编译 wheel，镜像构建不需要编译器。
 Compose 带 `/api/health` 健康检查，端口映射 `8080:8080`。
 
+**数据卷**：Compose 定义命名卷 `qpack-drill-data` 挂到容器 `/app/data`
+（环境变量 `QPACK_DRILL_DATA_DIR` 指向此处）。保存的演练现场以 JSON 文件
+存放在该卷中，`docker compose down` 后再 `up`、甚至重建镜像，分享链接
+依然有效；`docker compose down -v` 才会连卷一起删除。
+
 ### 本地虚拟环境（无 Docker 时）
 
 ```bash
@@ -97,15 +106,19 @@ python3 -m venv .venv
 
 ```bash
 cd qpack-drill
-.venv/bin/python -m unittest discover -s tests -v   # 19 个用例
+.venv/bin/python -m unittest discover -s tests -v   # 34 个用例
 # 或：.venv/bin/pip install -r requirements-dev.txt && pytest -q
 node --check app/static/app.js
 ```
 
 测试覆盖：反馈指令向量解析、线格式解析器与真实 `StreamBlocked` 预言机在
 5 个 cap × 5 个样例共 25 个产物上完全一致、两种剧本的中段/终态时序与字节数、
-cap=0 字面量回退、任意闸门切换下的上限不变量、以及经 FastAPI TestClient 的
-完整 HTTP 流程。
+cap=0 字面量回退、任意闸门切换下的上限不变量、经 FastAPI TestClient 的
+完整 HTTP 流程，以及**保存/恢复**：有积压（编码流或反馈被扣、流阻塞、流等
+名额）时导出→恢复出的连接状态逐字段一致并可续跑到 `done`、原轮/记录/各恢复
+轮互不影响、同一轮多份保存各自独立、恢复链（恢复→续跑→再保存→再恢复）、
+并发推进时导出恒落在操作边界、存储重启（同目录新建 Store）后链接可用、
+损坏/未知 id 的失败路径。
 
 ---
 
@@ -126,6 +139,15 @@ cap=0 字面量回退、任意闸门切换下的上限不变量、以及经 Fast
 - **跨上限对比表**：`/api/compare` 用同一引擎无头实跑 0–4 上限 × 两种剧本，
   展示字节拆分、节省率、接收端阻塞流、编码端排队流、中段与最终解码顺序、核对结果；
   每行可「用此上限开一轮」跳到交互式复现。
+- **保存演练现场 / 分享链接**：「💾 保存现场」把当前轮导出为不可变记录并生成
+  `/?restore=<id>` 链接；同一轮可保存多个进度、各有独立链接，自动推进途中也可
+  保存（导出在会话锁内完成，只落在单步/闸门操作的边界上）。打开链接时服务端用
+  pylsqpack 新建一条独立连接并重放操作日志：当时的阻塞流（真实挂在 pylsqpack
+  的 pending 队列里）、编码端已收确认与字节统计、仍扣在闸门队列里的表更新/反馈
+  全部按保存时刻重建，可接着单步或切换闸门。原轮、已保存记录与每次恢复出的轮
+  互不影响；恢复失败（链接失效/记录损坏）时页面留在当前轮。页面下方列表展示
+  所有已保存现场（时间、cap/tick/状态、阻塞与队列摘要），支持复制链接、页内
+  恢复与删除。
 - `/api/manifest` 返回与清单响应 `content-length: 409` 完全一致的真实 JSON 清单体。
 
 ## 4. HTTP API
@@ -140,21 +162,28 @@ cap=0 字面量回退、任意闸门切换下的上限不变量、以及经 Fast
 | POST | `/api/sessions/{id}/gate` | `{channel: "encoder"\|"feedback", held: bool}` |
 | POST | `/api/sessions/{id}/step` | 推进一个调度迭代 |
 | POST | `/api/sessions/{id}/run` | 推进到 idle/done |
+| POST | `/api/sessions/{id}/snapshots` | 保存当前现场 → `{snapshot_id, url_path, meta}`（201） |
+| GET | `/api/snapshots` | 列出所有已保存现场（摘要，新的在前） |
+| POST | `/api/snapshots/{id}/restore` | 恢复为独立新轮并返回其快照；未知 id 404、记录损坏 400 |
+| DELETE | `/api/snapshots/{id}` | 删除一份已保存现场 |
 | GET | `/api/compare?caps=0,1,2,3,4&script=encoder_hold\|feedback_hold\|both` | 跨上限无头对比 |
-| GET | `/`、`/static/*` | 演练页与静态资源 |
+| GET | `/`、`/static/*` | 演练页与静态资源；`/?restore=<id>` 打开即恢复 |
 
 ## 5. 实现结构与关键设计
 
 ```
 qpack-drill/
 ├── app/
-│   ├── main.py          # FastAPI 路由、会话注册表、静态页
-│   ├── qpack_engine.py  # Session：单连接双闸门、调度器、ACK 记账、快照/事件
+│   ├── main.py          # FastAPI 路由、会话注册表、快照端点、静态页
+│   ├── qpack_engine.py  # Session：单连接双闸门、调度器、ACK 记账、快照/事件、
+│   │                    #   操作日志导出与重放恢复
 │   ├── qpack_wire.py    # 只读 QPACK 线格式解析（反馈指令/头块/编码流）+ 静态表
 │   ├── samples.py       # 固定样例批次（D1-D4 重复长头 + M 清单 + 清单 JSON）
 │   ├── scenarios.py     # 无头剧本与跨上限对比（页面对比表/测试共用）
+│   ├── snapshots.py     # 已保存现场的磁盘存储（原子写、限量淘汰、id 校验）
 │   └── static/          # index.html / styles.css / app.js（原生 JS，无构建）
-├── tests/               # 19 个 unittest 用例
+├── data/                # 运行期生成：保存的现场 JSON（Compose 挂命名卷，已 gitignore）
+├── tests/               # 34 个 unittest 用例
 ├── Dockerfile / docker-compose.yml / .dockerignore
 └── requirements.txt / requirements-dev.txt
 ```
@@ -185,20 +214,41 @@ qpack-drill/
 - **字节口径**：`raw_field_bytes = Σ(name+value)`；`raw_http1_wire_bytes`
   另加每字段 `": "` 与 `\r\n` 共 4 B；QPACK 侧分别统计头块、表更新（每次
   `encode` 的编码流输出）、容量设置与反馈字节，均可在页面按流/按通道核对。
+- **保存/恢复的实现（操作日志 + 重放）**：pylsqpack 的 Encoder/Decoder 是 C
+  扩展对象、不可直接序列化，因此 `Session` 在锁内记录一份**确定性操作日志**
+  （构造参数 + 每次 `step`/`set_gate`）。保存即在会话锁内导出日志——`step`/
+  `set_gate` 全程持锁，导出只会落在两个已完成操作之间，自动推进途中保存也
+  不会截到单步或闸门操作的中途。恢复时新建一条 pylsqpack 连接并按序重放，
+  于是阻塞流真实挂回 pylsqpack 的 pending 队列、编码端 ACK 记账与字节统计、
+  闸门里扣住的表更新/反馈全部按保存时刻重建；引擎对同一操作序列完全确定
+  （仅事件耗时等墙面时钟不同），测试逐字段断言恢复轮与原轮一致。记录本身
+  不可变，恢复出的轮是全新对象：三方互不影响。
 
 ## 6. 自测与实测环境说明
 
 已在本工作容器内完成：
 
-- `python -m unittest discover -s tests`：**19/19 通过**（Python 3.11 +
-  pylsqpack 1.1.3 + FastAPI 0.165.1，venv 位于 `qpack-drill/.venv`，已 gitignore）。
-- 用锁定依赖启动真实 `uvicorn app.main:app`（即 Dockerfile 的 CMD），
-  curl 验证 `/`、`/static/*`、`/api/health`、`/api/samples`、`/api/manifest`、
-  `/api/compare` 均 200；用 httpx 走完建轮→单步→run→闸门→run 的完整 HTTP 流程。
-- 用 jsdom 26 加载真实 `index.html` + `app.js`，以真实会话快照为夹具驱动渲染，
-  **16/16 渲染断言通过、0 个前端运行时错误**（5 张流卡、阻塞/排队徽标、
-  对比表 5 行、15 条日志、hex/解析结构、闸门翻转均正常）；`node --check app.js` 通过。
-- `docker-compose.yml` 经 YAML 解析校验。
+- `python -m unittest discover -s tests` 与 `pytest -q`：**34/34 通过**
+  （Python 3.11 + pylsqpack 1.1.3 + FastAPI 0.165.1，venv 位于
+  `qpack-drill/.venv`，已 gitignore）。
+- 用锁定依赖启动真实 `uvicorn app.main:app`（即 Dockerfile 的 CMD，
+  `QPACK_DRILL_DATA_DIR` 指向临时目录），curl 验证 `/`、`/static/*`、
+  `/api/health`、`/api/samples`、`/api/manifest`、`/api/compare` 均 200；
+  用 httpx 走完建轮→单步→run→闸门→run 的完整 HTTP 流程。
+- **保存/恢复实测**：建轮（cap=2、扣编码流）跑到有积压的中段（D2/D3 阻塞、
+  D4 等名额、编码流闸门扣 551B）→ 保存得链接 → 恢复出独立新轮（阻塞流、
+  队列、潜在阻塞计数原样）→ 放行编码流续跑到 `done` 且头核对一致、
+  QPACK 合计 1159B，原轮保持 `settled` 不动；**杀掉 uvicorn 进程用同一数据
+  目录重启**（等价于容器重启带卷）后同一链接再次恢复并续跑成功；扣反馈剧本
+  （2 个 ACK 被扣）同样验证；自动推进（`/run`）与保存并发请求 6 轮，所有
+  保存均落在操作边界且全部可恢复；未知/畸形 id 恢复返回 404，当前轮不受
+  影响。
+- 用 jsdom 26 加载真实 `index.html` + `app.js`、以运行中的真实服务为后端：
+  **16/16 渲染断言通过、0 个前端运行时错误**（保存按钮与列表渲染、保存后
+  列表增长与旁白、页内恢复与地址栏链接更新、恢复轮可继续单步、直接用
+  `?restore=<id>` 打开页面即恢复且显示 2 条阻塞流与闸门队列、坏链接留在
+  当前轮）；`node --check app.js` 通过。
+- `docker-compose.yml` 经 YAML 解析校验（含命名卷与环境变量）。
 
 **未完成 / 环境限制（如实说明）**：
 
@@ -206,9 +256,12 @@ qpack-drill/
    `docker compose`/`podman`/socket，仅有镜像自带的 `docker-init`），因此
    未能在此环境实际执行 `docker compose up --build` 与容器内验证。Compose 与
    Dockerfile 已按标准编写并通过配置校验，依赖版本与本地实测一致、pylsqpack
-   为 abi3 manylinux wheel；在有 Docker 的机器上执行第 2 节命令即可启动。
+   为 abi3 manylinux wheel；数据卷持久化语义已用「同一数据目录重启 uvicorn
+   进程」等价验证。在有 Docker 的机器上执行第 2 节命令即可启动。
 2. 沙箱无 Chromium/Playwright，未做真实浏览器截图；前端行为由 jsdom + 语法
    检查 + API 契约测试覆盖。
 3. 演练是**协议语义级本地仿真**（闸门为应用层队列，字节经真实 pylsqpack
    编解码），不包含真实 QUIC/HTTP/3 网络栈、丢包/乱序与时延；闸门的扣住/
    放行等价于对 QPACK 控制流的人为延迟/扣留，足以演示阻塞机理与接续过程。
+4. 保存的记录格式带版本号（`version: 1`）；若未来引擎语义变化导致旧操作
+   日志重放结果不同，需要按版本迁移——当前未实现跨版本迁移。

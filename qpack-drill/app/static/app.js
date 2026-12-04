@@ -187,6 +187,8 @@ function setButtonsBusy(b) {
   $("#btnStop").disabled = !b;
   $("#gateEncBtn").disabled = b || !state;
   $("#gateFbBtn").disabled = b || !state;
+  // 保存只读导出、在会话锁内完成，自动推进途中也允许保存。
+  $("#btnSave").disabled = !state;
 }
 
 function showError(e) {
@@ -212,7 +214,8 @@ function render() {
 
 function renderMeta() {
   $("#sessionMeta").textContent =
-    `session ${state.id} · cap=${state.cap} · tick=${state.tick} · status=${state.status}`;
+    `session ${state.id} · cap=${state.cap} · tick=${state.tick} · status=${state.status}` +
+    (state.restored_from ? ` · 恢复自现场 ${state.restored_from}` : "");
 }
 
 function renderGates() {
@@ -466,6 +469,120 @@ function renderCompare() {
   });
 }
 
+/* --------------------------------------------------------------- snapshots */
+let snapshotList = [];
+
+function snapLink(id) {
+  return `${location.origin}/?restore=${id}`;
+}
+
+function snapSummary(m) {
+  const bits = [];
+  bits.push(`cap=${m.cap} · tick=${m.tick} · ${m.status}`);
+  if (m.decode_order_ids && m.decode_order_ids.length) {
+    bits.push(`已解 [${m.decode_order_ids.join("→")}]`);
+  }
+  if (m.receiver_blocked_ids && m.receiver_blocked_ids.length) {
+    bits.push(`阻塞 ${m.receiver_blocked_ids.join(",")}`);
+  }
+  if (m.cap_deferred_ids && m.cap_deferred_ids.length) {
+    bits.push(`等名额 ${m.cap_deferred_ids.join(",")}`);
+  }
+  const encQ = m.gates && m.gates.encoder, fbQ = m.gates && m.gates.feedback;
+  const q = [];
+  if (encQ && encQ.queue_chunks) q.push(`编码流扣 ${encQ.queue_chunks}块/${encQ.queue_bytes}B`);
+  if (fbQ && fbQ.queue_chunks) q.push(`反馈扣 ${fbQ.queue_chunks}块/${fbQ.queue_bytes}B`);
+  if (q.length) bits.push(q.join("，"));
+  bits.push(`潜在 ${m.potential_blocked}/${m.cap}`);
+  return bits.join(" · ");
+}
+
+async function saveSnapshot() {
+  if (!state) return;
+  try {
+    const resp = await api(`/api/sessions/${state.id}/snapshots`, {
+      method: "POST",
+      body: JSON.stringify({ label: "" }),
+    });
+    await loadSnapshots();
+    const link = snapLink(resp.snapshot_id);
+    setNarration(`💾 已保存当前现场（tick=${state.tick}，含闸门队列与确认记账）。恢复链接：<code>${esc(link)}</code> —— 发给同事即可从这一刻继续；此后本轮怎么操作都不会改动这份进度。`);
+  } catch (e) { showError(e); }
+}
+
+async function loadSnapshots() {
+  try {
+    const data = await api("/api/snapshots");
+    snapshotList = data.snapshots || [];
+    renderSnapshots();
+  } catch (e) {
+    $("#snapBody").innerHTML = `<tr><td colspan="4" style="color:var(--block)">列表加载失败：${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderSnapshots() {
+  const body = $("#snapBody");
+  if (!snapshotList.length) {
+    body.innerHTML = `<tr><td colspan="4" class="muted">尚无已保存的现场；点上方「💾 保存现场」生成第一个链接。</td></tr>`;
+    return;
+  }
+  body.innerHTML = snapshotList.map((m) => {
+    const when = m.created_at ? new Date(m.created_at).toLocaleString() : "—";
+    return `<tr>
+      <td class="num" style="white-space:nowrap">${esc(when)}<br><span class="muted" style="font-size:10.5px">${esc(m.id)}</span></td>
+      <td>${m.label ? `<b>${esc(m.label)}</b><br>` : ""}<span class="order-seq">${esc(snapSummary(m))}</span><br>
+        <span class="muted" style="font-size:11px">来源 session ${esc(m.source_session || "?")} · ${m.ops} 个操作</span></td>
+      <td><code class="snap-link">${esc(snapLink(m.id))}</code></td>
+      <td style="white-space:nowrap">
+        <button class="btn-mini" data-snap-copy="${esc(m.id)}">复制链接</button>
+        <button class="btn-mini" data-snap-restore="${esc(m.id)}">恢复</button>
+        <button class="btn-mini" data-snap-delete="${esc(m.id)}">删除</button>
+      </td>
+    </tr>`;
+  }).join("");
+  $$("#snapBody [data-snap-copy]").forEach((b) => b.addEventListener("click", () => copySnapLink(b.dataset.snapCopy, b)));
+  $$("#snapBody [data-snap-restore]").forEach((b) => b.addEventListener("click", () => restoreSnapshot(b.dataset.snapRestore).catch(showError)));
+  $$("#snapBody [data-snap-delete]").forEach((b) => b.addEventListener("click", () => deleteSnapshot(b.dataset.snapDelete)));
+}
+
+async function copySnapLink(id, btn) {
+  const link = snapLink(id);
+  try {
+    await navigator.clipboard.writeText(link);
+  } catch (_) {
+    const ta = document.createElement("textarea");
+    ta.value = link;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  if (btn) {
+    const old = btn.textContent;
+    btn.textContent = "已复制 ✓";
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  }
+}
+
+async function restoreSnapshot(id) {
+  // 恢复失败时留在当前轮：只有成功返回后才替换 state；异常向上抛出，
+  // 由调用方决定如何提示（当前轮保持原样）。
+  const restored = await api(`/api/snapshots/${id}/restore`, { method: "POST" });
+  state = restored;
+  logClearedAfter = 0;
+  history.replaceState(null, "", `/?restore=${id}`);
+  render();
+  setNarration(`🔁 已从现场 <code>${esc(id)}</code> 恢复出独立新轮（session ${esc(restored.id)}）：阻塞流、已收确认、闸门队列与字节统计均按保存时刻重建。可继续单步/切换闸门；这些操作只影响本轮，不改写已保存的进度。`);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+async function deleteSnapshot(id) {
+  try {
+    await api(`/api/snapshots/${id}`, { method: "DELETE" });
+    await loadSnapshots();
+  } catch (e) { showError(e); }
+}
+
 /* ------------------------------------------------------------------ wiring */
 function syncCapSeg() {
   $$("#capSeg button").forEach((b) => b.classList.toggle("active", Number(b.dataset.cap) === selectedCap));
@@ -486,6 +603,8 @@ $("#gateEncBtn").addEventListener("click", () => toggleGate("encoder"));
 $("#gateFbBtn").addEventListener("click", () => toggleGate("feedback"));
 $("#btnClearLog").addEventListener("click", () => { logClearedAfter = state ? state.events.length : 0; renderLog(); });
 $("#btnReloadCompare").addEventListener("click", loadCompare);
+$("#btnSave").addEventListener("click", saveSnapshot);
+$("#btnReloadSnapshots").addEventListener("click", loadSnapshots);
 $("#compareScript").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-script]");
   if (!btn) return;
@@ -494,7 +613,24 @@ $("#compareScript").addEventListener("click", (e) => {
   loadCompare();
 });
 
-loadSamples();
-loadCompare();
-// Auto-open a default round so the page is alive on first paint.
-createSession(2, true, false).catch((e) => { setNarration("初始会话创建失败：" + esc(e.message)); });
+async function boot() {
+  loadSamples();
+  loadCompare();
+  loadSnapshots();
+  const restoreId = new URLSearchParams(location.search).get("restore");
+  if (restoreId) {
+    // 打开分享链接：先尝试恢复；失败则留在（新建的）当前轮。
+    try {
+      await restoreSnapshot(restoreId);
+      return;
+    } catch (e) {
+      await createSession(2, true, false).catch((err) => setNarration("初始会话创建失败：" + esc(err.message)));
+      setNarration(`❌ 快照链接 ${esc(restoreId)} 恢复失败：${esc(e.message)}。已留在当前轮（新建默认轮），已保存的进度未被改动。`);
+      return;
+    }
+  }
+  // Auto-open a default round so the page is alive on first paint.
+  createSession(2, true, false).catch((e) => { setNarration("初始会话创建失败：" + esc(e.message)); });
+}
+
+boot();

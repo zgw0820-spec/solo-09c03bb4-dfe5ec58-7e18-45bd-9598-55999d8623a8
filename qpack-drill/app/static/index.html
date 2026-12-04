@@ -60,6 +60,7 @@
           <button class="btn" id="btnStep">单步推进</button>
           <button class="btn" id="btnRun">自动跑完</button>
           <button class="btn btn-accent" id="btnGuided">🎬 引导演示</button>
+          <button class="btn" id="btnSave" title="保存当前演练现场并生成可分享的恢复链接">💾 保存现场</button>
           <button class="btn btn-ghost" id="btnStop" disabled>停止</button>
         </div>
       </div>
@@ -145,6 +146,31 @@
       <p class="hint">
         对比行由后端 <code>/api/compare</code> 用同一引擎无头实跑生成：每个上限都完整执行「发送 → 扣住段 → 放行 → 接续」。
         点击行末「用此上限开一轮」可在上方交互式复现。
+      </p>
+    </section>
+
+    <!-- 已保存的演练现场 -->
+    <section class="card span-12">
+      <div class="card-head">
+        <h2>⑥ 已保存的演练现场 · 分享链接</h2>
+        <button class="btn-mini" id="btnReloadSnapshots">刷新列表</button>
+      </div>
+      <div class="table-wrap">
+        <table class="compare-table snap-table" id="snapTable">
+          <thead>
+            <tr>
+              <th>保存时间</th><th>现场摘要</th><th>恢复链接</th><th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="snapBody"><tr><td colspan="4" class="muted">尚无已保存的现场；点上方「💾 保存现场」生成第一个链接。</td></tr></tbody>
+        </table>
+      </div>
+      <p class="hint">
+        「💾 保存现场」把当前轮导出为一个不可变的进度记录（构造参数 + 操作日志），同一轮可保存多个进度、各有独立链接；
+        自动推进途中也可保存，导出只在单步/闸门操作的边界进行，不会截断到一半。
+        把链接发给同事后，每次打开都会用 pylsqpack 重建一条<b>独立</b>的模拟连接：当时的阻塞流、编码端已收确认与字节统计、
+        仍扣在闸门队列里的表更新/反馈全部按保存时刻恢复，可接着单步或切换闸门；原轮与恢复出的各轮互不影响。
+        记录保存在服务端数据卷中，容器重启后链接仍然有效。
       </p>
     </section>
 

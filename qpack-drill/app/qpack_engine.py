@@ -24,6 +24,7 @@ literal occurrence of the long headers) decode immediately.
 
 from __future__ import annotations
 
+import copy
 import itertools
 import threading
 import time
@@ -35,6 +36,9 @@ import pylsqpack
 
 from . import qpack_wire as wire
 from .samples import SAMPLES, Sample
+
+# Version of the exported snapshot state format (bump on incompatible change).
+STATE_VERSION = 1
 
 # Stream lifecycle phases
 PENDING = "pending"            # not encoded yet
@@ -152,6 +156,17 @@ class Session:
         self.table_capacity = table_capacity
         self.created_monotonic = time.monotonic()
         self.lock = threading.RLock()
+
+        # Constructor-time gate states and the deterministic operation log.
+        # Every public mutator (step / set_gate) appends one entry here while
+        # holding ``self.lock``, so ``export_state`` always observes a boundary
+        # between completed operations -- never half a step or half a gate
+        # flip.  Replaying the log through the same public methods rebuilds an
+        # independent pylsqpack connection in exactly this state.
+        self.initial_hold_encoder = bool(hold_encoder)
+        self.initial_hold_feedback = bool(hold_feedback)
+        self.op_log: list[dict[str, Any]] = []
+        self.restored_from: str | None = None
 
         # Real pylsqpack codec pair.  The round cap is wired into both sides
         # exactly like a QPACK settings exchange: the decoder's
@@ -307,6 +322,7 @@ class Session:
                     self._pump_feedback()
             else:
                 raise ValueError(f"unknown channel {channel!r}")
+            self.op_log.append({"op": "gate", "channel": channel, "held": bool(held)})
             self.last_action = "gate"
             return self.snapshot()
 
@@ -616,6 +632,7 @@ class Session:
             action = self._schedule_one()
             self.last_action = action or "idle"
             self._record_potential()
+            self.op_log.append({"op": "step"})
             return self.snapshot()
 
     def _schedule_one(self) -> str | None:
@@ -679,6 +696,95 @@ class Session:
                 break
         return self.snapshot()
 
+    # ---------------------------------------------------- save / restore
+    def export_state(self) -> dict[str, Any]:
+        """Capture everything needed to rebuild this exact round later.
+
+        The export runs under the session lock, so it always observes a
+        boundary between two completed operations -- never the middle of a
+        ``step`` or a ``set_gate`` call.  The state is the constructor
+        arguments plus the deterministic operation log; it contains no
+        pylsqpack objects and is JSON-serializable.
+        """
+        with self.lock:
+            return {
+                "version": STATE_VERSION,
+                "cap": self.cap,
+                "table_capacity": self.table_capacity,
+                "hold_encoder": self.initial_hold_encoder,
+                "hold_feedback": self.initial_hold_feedback,
+                "ops": copy.deepcopy(self.op_log),
+            }
+
+    def export_state_with_snapshot(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """``export_state`` plus a display snapshot taken under the same lock
+        acquisition, so a saved record's summary can never disagree with the
+        replayable state by an interleaved step."""
+        with self.lock:
+            return self.export_state(), self.snapshot()
+
+    @classmethod
+    def restore(cls, state: dict[str, Any], restored_from: str | None = None) -> "Session":
+        """Rebuild an independent simulated connection from an exported state.
+
+        A brand-new pylsqpack Encoder/Decoder pair is created and every
+        recorded operation is replayed through the public ``step`` /
+        ``set_gate`` methods, so the restored round genuinely re-derives the
+        saved moment: streams blocked inside pylsqpack, the encoder-side ack
+        accounting and byte statistics, and the table updates / feedback
+        chunks still detained in the gate queues.  The new session shares
+        nothing with the original round; any validation or codec failure
+        raises before a half-built session can escape.
+        """
+        if not isinstance(state, dict):
+            raise ValueError("snapshot state must be an object")
+        if state.get("version") != STATE_VERSION:
+            raise ValueError(
+                f"unsupported snapshot state version {state.get('version')!r}"
+            )
+        try:
+            cap = int(state["cap"])
+            table_capacity = int(state["table_capacity"])
+            hold_encoder = bool(state["hold_encoder"])
+            hold_feedback = bool(state["hold_feedback"])
+            ops = state["ops"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"snapshot state is missing fields: {exc}") from exc
+        if not isinstance(ops, list):
+            raise ValueError("snapshot state ops must be a list")
+
+        # Constructor validation (cap / table_capacity ranges) happens here.
+        sess = cls(
+            cap=cap,
+            hold_encoder=hold_encoder,
+            hold_feedback=hold_feedback,
+            table_capacity=table_capacity,
+        )
+        for i, op in enumerate(ops):
+            if not isinstance(op, dict):
+                raise ValueError(f"snapshot op #{i} is not an object: {op!r}")
+            kind = op.get("op")
+            if kind == "step":
+                sess.step()
+            elif kind == "gate":
+                channel = op.get("channel")
+                if channel not in ("encoder", "feedback"):
+                    raise ValueError(f"snapshot op #{i} has unknown channel {channel!r}")
+                sess.set_gate(channel, bool(op.get("held")))
+            else:
+                raise ValueError(f"snapshot op #{i} has unknown kind {kind!r}")
+        sess.restored_from = restored_from
+        if restored_from:
+            sess._add_event(
+                "connection",
+                f"本轮由已保存的演练现场 {restored_from} 恢复：新建独立 pylsqpack "
+                f"连接并重放 {len(ops)} 个操作，阻塞流、已收确认、闸门队列与字节"
+                f"统计均按保存时刻重建；后续操作不影响已保存的进度",
+                level="info",
+                restored_from=restored_from,
+            )
+        return sess
+
     # -------------------------------------------------------------- snapshot
     def _stats(self) -> dict[str, Any]:
         block_bytes = sum(rt.block_bytes for rt in self.streams.values())
@@ -731,6 +837,8 @@ class Session:
                 "tick": self.tick,
                 "status": self.status(),
                 "last_action": self.last_action,
+                "restored_from": self.restored_from,
+                "ops_count": len(self.op_log),
                 "potential_blocked": self.potential_blocked,
                 "max_potential": self.max_potential,
                 "acked_sids": sorted(self.acked_sids),

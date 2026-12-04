@@ -7,6 +7,12 @@ services:
     container_name: qpack-drill
     ports:
       - "8080:8080"
+    environment:
+      # Saved drill scenes (share links) are stored under this directory.
+      - QPACK_DRILL_DATA_DIR=/app/data
+    volumes:
+      # Named volume: saved snapshot links keep working across restarts.
+      - qpack-drill-data:/app/data
     restart: unless-stopped
     healthcheck:
       test:
@@ -18,3 +24,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 10s
+
+volumes:
+  qpack-drill-data:

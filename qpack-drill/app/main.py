@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Literal
 
 import pylsqpack
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -15,9 +16,14 @@ from pydantic import BaseModel, Field
 from .samples import MANIFEST_BODY, MANIFEST_OBJECT, SAMPLES, TOTAL_HTTP1_WIRE_BYTES, TOTAL_RAW_FIELD_BYTES
 from .qpack_engine import Session
 from .scenarios import run_comparison
+from .snapshots import SnapshotCorrupt, SnapshotNotFound, SnapshotStore
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
+
+# Saved drill scenes live here as JSON files; docker-compose mounts a named
+# volume at this path so share links survive container restarts.
+DATA_DIR = Path(os.environ.get("QPACK_DRILL_DATA_DIR", str(BASE_DIR.parent / "data")))
 
 app = FastAPI(
     title="HTTP/3 QPACK 动态表阻塞演练",
@@ -29,6 +35,8 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 _sessions: dict[str, Session] = {}
 _sessions_lock = threading.Lock()
 _MAX_SESSIONS = 32
+
+snapshot_store = SnapshotStore(DATA_DIR / "snapshots")
 
 
 class SessionCreateIn(BaseModel):
@@ -43,12 +51,25 @@ class GateIn(BaseModel):
     held: bool
 
 
+class SnapshotSaveIn(BaseModel):
+    label: str = Field(default="", max_length=120)
+
+
 def _get_session(sid: str) -> Session:
     with _sessions_lock:
         sess = _sessions.get(sid)
     if sess is None:
         raise HTTPException(status_code=404, detail=f"session {sid} not found")
     return sess
+
+
+def _register_session(sess: Session) -> None:
+    with _sessions_lock:
+        _sessions[sess.id] = sess
+        # Simple bounded registry: drop the oldest sessions.
+        if len(_sessions) > _MAX_SESSIONS:
+            for old_id in list(_sessions)[: len(_sessions) - _MAX_SESSIONS]:
+                _sessions.pop(old_id, None)
 
 
 @app.get("/api/health")
@@ -113,12 +134,7 @@ def create_session(body: SessionCreateIn) -> dict:
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    with _sessions_lock:
-        _sessions[sess.id] = sess
-        # Simple bounded registry: drop the oldest sessions.
-        if len(_sessions) > _MAX_SESSIONS:
-            for old_id in list(_sessions)[: len(_sessions) - _MAX_SESSIONS]:
-                _sessions.pop(old_id, None)
+    _register_session(sess)
     return sess.snapshot()
 
 
@@ -152,6 +168,102 @@ def run_session(sid: str) -> dict:
         return sess.run_until_idle()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"{type(exc).__name__}: {exc}") from exc
+
+
+# ------------------------------------------------------------- snapshots
+def _snapshot_meta(sess: Session, snap: dict, label: str) -> dict:
+    """Small display summary stored next to the replayable state."""
+    gates = snap["gates"]
+    return {
+        "label": label,
+        "source_session": sess.id,
+        "cap": snap["cap"],
+        "table_capacity": snap["table_capacity"],
+        "tick": snap["tick"],
+        "status": snap["status"],
+        "ops": snap["ops_count"],
+        "decode_order_ids": snap["decode_order_ids"],
+        "potential_blocked": snap["potential_blocked"],
+        "max_potential": snap["max_potential"],
+        "acked_sids": snap["acked_sids"],
+        "receiver_blocked_ids": [
+            s["sample_id"] for s in snap["streams"] if s["phase"] == "blocked"
+        ],
+        "cap_deferred_ids": snap["cap_deferred_ids"],
+        "gates": {
+            "encoder": {"held": gates["encoder"]["held"], **{
+                "queue_chunks": gates["encoder"]["queue_chunks"],
+                "queue_bytes": gates["encoder"]["queue_bytes"],
+            }},
+            "feedback": {"held": gates["feedback"]["held"], **{
+                "queue_chunks": gates["feedback"]["queue_chunks"],
+                "queue_bytes": gates["feedback"]["queue_bytes"],
+            }},
+        },
+        "stats": {
+            "header_block_bytes": snap["stats"]["header_block_bytes"],
+            "table_update_bytes": snap["stats"]["table_update_bytes"],
+            "feedback_bytes": snap["stats"]["feedback_bytes"],
+            "qpack_total_bytes": snap["stats"]["qpack_total_bytes"],
+        },
+    }
+
+
+@app.post("/api/sessions/{sid}/snapshots", status_code=201)
+def save_snapshot(sid: str, body: SnapshotSaveIn | None = Body(default=None)) -> dict:
+    """Save the current drill scene; the returned link restores it later.
+
+    The export happens under the session lock, so it can run while the round
+    is auto-advancing without ever cutting into the middle of a step or a
+    gate operation.
+    """
+    sess = _get_session(sid)
+    label = (body.label if body else "").strip()
+    state, snap = sess.export_state_with_snapshot()
+    meta = _snapshot_meta(sess, snap, label)
+    record = snapshot_store.save(state, meta)
+    snap_id = record["id"]
+    return {
+        "snapshot_id": snap_id,
+        "url_path": f"/?restore={snap_id}",
+        "meta": record["meta"],
+        "created_at": record["created_at"],
+    }
+
+
+@app.get("/api/snapshots")
+def list_snapshots() -> dict:
+    return {"snapshots": snapshot_store.list()}
+
+
+@app.post("/api/snapshots/{snap_id}/restore")
+def restore_snapshot(snap_id: str) -> dict:
+    """Rebuild an independent simulated connection from a saved scene."""
+    try:
+        record = snapshot_store.get(snap_id)
+    except SnapshotNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SnapshotCorrupt as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        sess = Session.restore(record["state"], restored_from=snap_id)
+    except Exception as exc:
+        # Restore failed: nothing is registered; the caller's current round
+        # is untouched (the page keeps it and only swaps on success).
+        raise HTTPException(status_code=400, detail=f"restore failed: {type(exc).__name__}: {exc}") from exc
+    _register_session(sess)
+    return sess.snapshot()
+
+
+@app.delete("/api/snapshots/{snap_id}")
+def delete_snapshot(snap_id: str) -> dict:
+    try:
+        deleted = snapshot_store.delete(snap_id)
+    except SnapshotNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"snapshot {snap_id} not found")
+    return {"deleted": True, "snapshot_id": snap_id}
 
 
 @app.get("/api/compare")

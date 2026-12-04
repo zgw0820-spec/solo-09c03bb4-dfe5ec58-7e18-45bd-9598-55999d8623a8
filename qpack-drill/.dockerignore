@@ -12,3 +12,4 @@ tests/
 .dockerignore
 Dockerfile
 docker-compose.yml
+data/
